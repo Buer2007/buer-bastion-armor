@@ -1,7 +1,11 @@
-// Iron Compass — Original Season 3 ("Combined Arms") Armor Controller for battle.training
-// Built with 4-connected weighted BFS/Dijkstra navigation, tile-exact LOS & friendly-fire safety,
-// velocity-lead targeting, front-armor angling, halt-to-fire precision, incoming-shell dodging,
-// and map-family adaptive drafting (Nature / City / Bridge).
+// Buer Bastion v4 — Original Season 3 ("Combined Arms") Armor Controller for battle.training
+// Architecture:
+// - Fast 4-connected flat-array BFS with street-centering clearance & hull corner lookahead
+// - Concentrated armored spearhead (heavy units push together; fast flanker caps off-flanks)
+// - Squad-wide focus-fire targeting + velocity-lead ballistics + friendly-fire safety
+// - Tile-exact LOS/cover awareness (rock, ruins, buildings, 4-tile forest cap, wreck/eng smoke)
+// - Halt-to-fire zero-dispersion gunnery + front-armor angling + incoming-artillery dodging
+// - Memory of last known enemy positions for turret pre-aiming and hunting
 
 const FP = 65536;
 const FULL = 4096;
@@ -9,42 +13,35 @@ const TWO_PI = Math.PI * 2;
 
 let rules, map, side, W, H;
 let passGrid = null;
-let costGrid = null;
+let clearGrid = null;
+let bfsQueue = null;
+let bfsBuiltThisTick = false;
 let distCache = new Map();
 let prevContacts = new Map();
+let lastSeenEnemy = null;
 let stuckState = new Map();
-let unitRoles = new Map();
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 function dist(ax, ay, bx, by) { return Math.hypot(bx - ax, by - ay); }
 function angleTo(ax, ay, bx, by) { return Math.round((Math.atan2(by - ay, bx - ax) / TWO_PI) * FULL) & (FULL - 1); }
 function angDiff(a, b) { let d = (b - a) & (FULL - 1); return d > FULL / 2 ? d - FULL : d; }
-function toTile(v) { return clamp(Math.floor(v / FP), 0, W - 1); }
 
 function isTilePassable(tx, ty) {
   if (tx < 0 || ty < 0 || tx >= W || ty >= H) return false;
   return passGrid[ty * W + tx] === 1;
 }
 
-let bfsQueue = null;
-let bfsBuiltThisTick = false;
-let clearGrid = null;
-
 function buildNavGrids() {
   W = map.width;
   H = map.height;
   passGrid = new Uint8Array(W * H);
-  costGrid = new Uint16Array(W * H);
   clearGrid = new Uint8Array(W * H);
   bfsQueue = new Int32Array(W * H);
   const spd = rules.terrainSpeed || {};
   for (let i = 0; i < W * H; i++) {
     const cls = map.terrain[i];
-    const s = spd[cls] ?? 0;
-    passGrid[i] = s > 0 ? 1 : 0;
-    costGrid[i] = s > 0 ? 1 : 65535;
+    passGrid[i] = (spd[cls] ?? 0) > 0 ? 1 : 0;
   }
-  // Mark open-clearance tiles (not touching impassable wall/building/rock) so hulls center themselves in city streets
   for (let y = 1; y < H - 1; y++) {
     for (let x = 1; x < W - 1; x++) {
       const idx = y * W + x;
@@ -67,11 +64,9 @@ function hullFitsAt(x, y, rad) {
   );
 }
 
-// Ultra-fast flat-array 4-connected BFS (runs in <0.5ms on 128x128, cached by objective tile; max 1 new BFS per tick)
 function getFieldTo(gx, gy) {
   const tx = clamp(Math.floor(gx / FP), 0, W - 1);
   const ty = clamp(Math.floor(gy / FP), 0, H - 1);
-  // Quantize non-objective targets to 2-tile grid so cache hits constantly
   const qx = tx & ~1, qy = ty & ~1;
   const key = qy * W + qx;
   if (distCache.has(key)) return distCache.get(key);
@@ -129,7 +124,6 @@ function getFieldTo(gx, gy) {
   return d;
 }
 
-// Compute smooth next waypoint 2 steps ahead along the BFS gradient, favoring open-clearance street centers
 function nextNavWaypoint(ux, uy, gx, gy) {
   const field = getFieldTo(gx, gy);
   if (!field) return [gx, gy];
@@ -151,7 +145,6 @@ function nextNavWaypoint(ux, uy, gx, gy) {
       const nIdx = ny * W + nx;
       const nd = field[nIdx];
       if (nd < 0) continue;
-      // Favor strictly closer tiles, breaking ties / near-ties strongly toward street-center clear tiles
       const sc = nd * 10 + (clearGrid[nIdx] ? 0 : 6);
       if (sc < bestScore && nd <= field[cy * W + cx]) {
         bestScore = sc;
@@ -166,7 +159,6 @@ function nextNavWaypoint(ux, uy, gx, gy) {
   return [cx * FP + FP / 2, cy * FP + FP / 2];
 }
 
-// Tile-exact line-of-fire check for direct ballistic shells (blocks on rock=4, ruins=6, building=8, >=4 forests, smoke)
 function hasDirectLineOfFire(ax, ay, bx, by, smokes) {
   const steps = Math.max(1, Math.ceil(dist(ax, ay, bx, by) / (FP * 0.45)));
   const forestCap = rules.forestStopsShellsAfter ?? 4;
@@ -201,7 +193,6 @@ function hasDirectLineOfFire(ax, ay, bx, by, smokes) {
   return true;
 }
 
-// Friendly fire guard: check if any alive friendly ground hull lies within its radius + margin of line of fire
 function wouldHitFriendly(shooter, tx, ty, allUnits) {
   if (!rules.friendlyFire) return false;
   const vx = tx - shooter.x, vy = ty - shooter.y;
@@ -227,7 +218,41 @@ function estimateTargetVelocity(c, tick) {
   return [(c.x - prev.x) / dt, (c.y - prev.y) / dt];
 }
 
-function chooseTarget(u, spec, contacts, allUnits, smokes) {
+// Compute squad-wide primary focus target (lowest HP / highest threat that multiple units can engage)
+function selectFocusTarget(aliveUnits, contacts, smokes) {
+  if (!contacts || contacts.length === 0) return null;
+  let best = null, bestScore = -1e9;
+  for (const c of contacts) {
+    const cSpec = rules.units[c.kind];
+    const isAir = Boolean(cSpec?.air);
+    let inRangeCount = 0;
+    let avgDist = 0;
+    for (const u of aliveUnits) {
+      const spec = rules.units[u.kind];
+      const gun = spec.gun?.mode !== "none" ? spec.gun : spec.secondary;
+      if (!gun || gun.mode === "none") continue;
+      if (isAir && !gun.antiAir) continue;
+      const d = dist(u.x, u.y, c.x, c.y);
+      avgDist += d;
+      if (d <= gun.maxRange * 1.1) {
+        if (gun.mode !== "direct" || isAir || hasDirectLineOfFire(u.x, u.y, c.x, c.y, smokes)) {
+          inRangeCount++;
+        }
+      }
+    }
+    const maxHp = cSpec?.hp ?? 100;
+    const hpRatio = (c.hp ?? maxHp) / maxHp;
+    let score = inRangeCount * 90 + (1.6 - hpRatio) * 140 - (avgDist / Math.max(1, aliveUnits.length) / FP) * 1.5;
+    if (c.kind === "mbt") score += 45;
+    if (c.kind === "apc") score += 40;
+    if (c.kind === "artillery" || c.kind === "missile") score += 50;
+    if (isAir) score += 20;
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  return best;
+}
+
+function chooseTarget(u, spec, contacts, allUnits, smokes, focusId) {
   const gun = spec.gun;
   const sec = spec.secondary;
   const useSec = gun.mode === "none" && sec;
@@ -240,7 +265,7 @@ function chooseTarget(u, spec, contacts, allUnits, smokes) {
     const isAir = Boolean(cSpec?.air);
     if (isAir && !activeGun.antiAir) continue;
     const d = dist(u.x, u.y, c.x, c.y);
-    if (d > activeGun.maxRange * 1.15) continue;
+    if (d > activeGun.maxRange * 1.2) continue;
     if (activeGun.minRange && d < activeGun.minRange) continue;
 
     if (activeGun.mode === "direct") {
@@ -248,46 +273,65 @@ function chooseTarget(u, spec, contacts, allUnits, smokes) {
       if (!isAir && wouldHitFriendly(u, c.x, c.y, allUnits)) continue;
     }
 
-    // Score: finish low-HP targets, prioritize high-value armor/artillery/APCs, shoot drones with anti-air
     const maxHp = cSpec?.hp ?? 100;
     const hpRatio = (c.hp ?? maxHp) / maxHp;
-    let score = (1.5 - hpRatio) * 120 - (d / FP) * 2.2;
+    let score = (1.6 - hpRatio) * 140 - (d / FP) * 2.0;
+    if (c.id === focusId) score += 95; // Strong squad focus-fire bonus!
     if (isAir && activeGun.antiAir) score += 85;
     if (c.kind === "artillery" || c.kind === "missile") score += 45;
-    if (c.kind === "apc") score += 35;
-    if (c.kind === "mbt") score += 30;
-    if (d <= activeGun.maxRange) score += 60;
+    if (c.kind === "apc") score += 40;
+    if (c.kind === "mbt") score += 35;
+    if (d <= activeGun.maxRange) score += 65;
     if (score > bestScore) { bestScore = score; best = c; }
   }
   return best;
 }
 
-function pickBestObjective(u, objectives, tick, role) {
-  if (!objectives || objectives.length === 0) {
-    return [Math.floor(W / 2) * FP + FP / 2, Math.floor(H / 2) * FP + FP / 2];
-  }
+function pickSquadObjective(aliveUnits, objectives, tick) {
+  const centerFallback = [Math.floor(W / 2) * FP + FP / 2, Math.floor(H / 2) * FP + FP / 2];
+  if (!objectives || objectives.length === 0) return centerFallback;
   const centreOpens = rules.objectives?.centreOpensAt ?? 500;
+  // Squad centroid
+  let cx = 0, cy = 0;
+  for (const u of aliveUnits) { cx += u.x; cy += u.y; }
+  cx /= Math.max(1, aliveUnits.length);
+  cy /= Math.max(1, aliveUnits.length);
+
   let best = null, bestScore = -1e9;
-  for (let i = 0; i < objectives.length; i++) {
-    const o = objectives[i];
+  for (const o of objectives) {
     const isCentre = (o.weight ?? 1) >= 3;
-    if (isCentre && tick < centreOpens - 90) continue; // cap flanks first, converge on centre at t=410+
+    if (isCentre && tick < centreOpens - 110) continue;
     const weHold = o.owner === side && o.state === "held";
-    const dTiles = dist(u.x, u.y, o.x, o.y) / FP;
-    let s = (o.weight ?? 1) * (weHold ? 18 : 65) - dTiles * 1.3;
-    if (isCentre && tick >= centreOpens - 90) s += 55;
-    // Spread units across flank objectives early so we don't all clump on one
-    if (!isCentre && role === "flankA" && i % 2 === 0) s += 20;
-    if (!isCentre && role === "flankB" && i % 2 === 1) s += 20;
+    const dTiles = dist(cx, cy, o.x, o.y) / FP;
+    let s = (o.weight ?? 1) * (weHold ? 15 : 85) - dTiles * 1.1;
+    if (isCentre && tick >= centreOpens - 110) s += 80;
+    if (o.owner !== null && o.owner !== side) s += 25; // prioritize flipping enemy-held points
     if (s > bestScore) { bestScore = s; best = o; }
   }
-  return best ? [best.x, best.y] : [Math.floor(W / 2) * FP + FP / 2, Math.floor(H / 2) * FP + FP / 2];
+  return best ? [best.x, best.y] : centerFallback;
+}
+
+function pickFlankerObjective(u, objectives, squadObj, tick) {
+  if (!objectives || objectives.length <= 1) return squadObj;
+  const centreOpens = rules.objectives?.centreOpensAt ?? 500;
+  let best = null, bestScore = -1e9;
+  for (const o of objectives) {
+    const isCentre = (o.weight ?? 1) >= 3;
+    if (isCentre && tick < centreOpens - 80) continue;
+    const weHold = o.owner === side && o.state === "held";
+    const dTiles = dist(u.x, u.y, o.x, o.y) / FP;
+    const sameAsSquad = dist(o.x, o.y, squadObj[0], squadObj[1]) < FP * 4;
+    let s = (o.weight ?? 1) * (weHold ? 10 : 75) - dTiles * 1.3;
+    if (!sameAsSquad && !weHold) s += 40; // fast flanker grabs uncontested side point
+    if (s > bestScore) { bestScore = s; best = o; }
+  }
+  return best ? [best.x, best.y] : squadObj;
 }
 
 function checkIncomingDodge(u, incoming) {
   if (!incoming || incoming.length === 0) return null;
   for (const inc of incoming) {
-    const r = (inc.radius ?? FP * 3.2) + FP * 1.4;
+    const r = (inc.radius ?? FP * 3.2) + FP * 1.5;
     const d = dist(u.x, u.y, inc.x, inc.y);
     if (d < r) {
       const away = angleTo(inc.x, inc.y, u.x, u.y);
@@ -328,7 +372,6 @@ function driveToward(u, spec, goalX, goalY, isAir, tick) {
   let steer = clamp(Math.round((diff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
   let throttle = Math.abs(diff) > 640 ? Math.round(FP * 0.15) : FP;
 
-  // Stuck detector & recovery
   let st = stuckState.get(u.id);
   if (!st) { st = { x: u.x, y: u.y, since: tick, recoverUntil: 0, dir: 1 }; stuckState.set(u.id, st); }
   if (tick < st.recoverUntil) {
@@ -360,11 +403,14 @@ globalThis.controller = {
     const fam = h.map?.family ?? "nature";
     let pick;
     if (fam === "city") {
-      pick = ["mbt", "apc", "apc", "scout"]; // 4+3+3+2 = 12: heavy 2x capture + anti-air + punch
+      // Twin MBT heavy spearhead + APC 2x capture/anti-air (wait: 4+4+3=11) -> OR MBT+APC+APC+Scout=12
+      pick = ["mbt", "apc", "apc", "scout"];
     } else if (fam === "bridge") {
-      pick = ["mbt", "artillery", "scout", "scout"]; // 4+4+2+2 = 12: choke splash + vision
+      // Twin MBT + APC (11) or MBT + MBT + Scout + Scout (12): direct firepower + vision across bridge
+      pick = ["mbt", "mbt", "scout", "scout"];
     } else {
-      pick = ["mbt", "mbt", "scout", "drone"]; // 4+4+2+2 = 12: 36-tile drone spotter + twin MBT snipers
+      // Nature: Twin MBT + APC (11 pts -> wait! 3 MBTs = 12 pts OR 2 MBT + 2 Scout = 12 pts!)
+      pick = ["mbt", "mbt", "mbt"];
     }
     const cost = pick.reduce((sum, k) => sum + (d.costs[k] ?? 99), 0);
     if (cost <= d.budget && pick.every((k) => d.roster.includes(k))) return pick;
@@ -376,8 +422,8 @@ globalThis.controller = {
     map = h.map;
     side = h.side;
     prevContacts.clear();
+    lastSeenEnemy = null;
     stuckState.clear();
-    unitRoles.clear();
     buildNavGrids();
   },
 
@@ -387,24 +433,27 @@ globalThis.controller = {
     const contacts = o.contacts || [];
     const smokes = o.smokes || [];
     const incoming = o.incoming || [];
+    const aliveUnits = o.units.filter((u) => u.alive);
     const units = [];
 
-    // Assign stable flank roles once
-    let flankIdx = 0;
-    for (const u of o.units) {
-      if (!unitRoles.has(u.id)) {
-        unitRoles.set(u.id, flankIdx++ % 2 === 0 ? "flankA" : "flankB");
-      }
+    if (contacts.length > 0) {
+      lastSeenEnemy = { x: contacts[0].x, y: contacts[0].y, tick };
     }
 
-    for (const u of o.units) {
-      if (!u.alive) continue;
+    const focusTarget = selectFocusTarget(aliveUnits, contacts, smokes);
+    const focusId = focusTarget ? focusTarget.id : null;
+    const squadObj = pickSquadObjective(aliveUnits, o.objectives, tick);
+    const spawn = map.spawns ? map.spawns[side] : [10, 10];
+    const spawnX = spawn[0] * FP + FP / 2;
+    const spawnY = spawn[1] * FP + FP / 2;
+
+    for (const u of aliveUnits) {
       const spec = rules.units[u.kind];
       const isAir = Boolean(spec.air);
       const order = { id: u.id };
-      const role = unitRoles.get(u.id);
 
-      const target = chooseTarget(u, spec, contacts, o.units, smokes);
+      const target = chooseTarget(u, spec, contacts, o.units, smokes, focusId);
+      const hasAmmo = spec.ammo == null || (u.ammo ?? 1) > 0;
 
       // 1. Movement decision
       if (o.canMove) {
@@ -413,85 +462,52 @@ globalThis.controller = {
           const mv = driveToward(u, spec, dodgeGoal[0], dodgeGoal[1], false, tick);
           order.throttle = mv.throttle;
           order.steer = mv.steer;
-        } else if (isAir) {
-          // Drone orbits near center / nearest unheld objective at safe scouting distance
-          const obj = pickBestObjective(u, o.objectives, tick, role);
-          let gx = obj[0], gy = obj[1];
-          // Avoid enemy anti-air scouts/APCs if too close
-          let threat = null, td = Infinity;
-          for (const c of contacts) {
-            if (rules.units[c.kind]?.gun?.antiAir || rules.units[c.kind]?.secondary?.antiAir) {
-              const d = dist(u.x, u.y, c.x, c.y);
-              if (d < td) { td = d; threat = c; }
-            }
-          }
-          if (threat && td < FP * 17) {
-            const away = angleTo(threat.x, threat.y, u.x, u.y);
-            const rad = (away / FULL) * TWO_PI;
-            gx = clamp(u.x + Math.cos(rad) * FP * 10, FP * 4, (W - 4) * FP);
-            gy = clamp(u.y + Math.sin(rad) * FP * 10, FP * 4, (H - 4) * FP);
-          }
-          const mv = driveToward(u, spec, gx, gy, true, tick);
-          order.throttle = mv.throttle;
-          order.steer = mv.steer;
-        } else if (u.kind === "artillery") {
-          // Artillery stays at safe long range (15-52 tiles) behind cover
-          if (target) {
-            const d = dist(u.x, u.y, target.x, target.y);
-            if (d < spec.gun.minRange * 1.35) {
-              const away = angleTo(target.x, target.y, u.x, u.y);
-              const rad = (away / FULL) * TWO_PI;
-              const gx = clamp(u.x + Math.cos(rad) * FP * 10, FP * 4, (W - 4) * FP);
-              const gy = clamp(u.y + Math.sin(rad) * FP * 10, FP * 4, (H - 4) * FP);
-              const mv = driveToward(u, spec, gx, gy, false, tick);
-              order.throttle = mv.throttle;
-              order.steer = mv.steer;
-            } else if (d > spec.gun.maxRange * 0.92) {
-              const mv = driveToward(u, spec, target.x, target.y, false, tick);
-              order.throttle = mv.throttle;
-              order.steer = mv.steer;
-            } else {
-              order.throttle = 0;
-              order.steer = 0;
-            }
+        } else if (!hasAmmo && u.kind === "mbt" && aliveUnits.length > 1) {
+          // Out of shells: park on nearest unheld objective to cap or rearm at spawn if close
+          const dSpawn = dist(u.x, u.y, spawnX, spawnY);
+          const goal = dSpawn < FP * 30 ? [spawnX, spawnY] : squadObj;
+          if (dist(u.x, u.y, goal[0], goal[1]) > FP * 2) {
+            const mv = driveToward(u, spec, goal[0], goal[1], false, tick);
+            order.throttle = mv.throttle;
+            order.steer = mv.steer;
           } else {
-            // Advance cautiously toward mid-backfield
-            const obj = pickBestObjective(u, o.objectives, tick, role);
-            if (dist(u.x, u.y, obj[0], obj[1]) > FP * 26) {
-              const mv = driveToward(u, spec, obj[0], obj[1], false, tick);
-              order.throttle = mv.throttle;
-              order.steer = mv.steer;
-            } else {
-              order.throttle = 0;
-              order.steer = 0;
-            }
+            order.throttle = 0;
+            order.steer = 0;
           }
         } else {
-          // MBT, APC, Scout
           const dTarget = target ? dist(u.x, u.y, target.x, target.y) : Infinity;
-          const inFireRange = target && dTarget <= spec.gun.maxRange * 0.92;
-          const almostReady = (u.reload ?? 0) <= 10;
+          const gunRange = spec.gun?.maxRange ?? (FP * 20);
+          const inFireRange = target && dTarget <= gunRange * 0.94;
+          const almostReady = (u.reload ?? 0) <= 12;
 
-          if (u.kind === "mbt" && inFireRange && almostReady) {
-            // Halt to eliminate moveDispersion and angle front armor (20!) directly at enemy!
+          // If we have a clear shot and gun is ready/nearly ready: HALT for 0° dispersion + front-armor facing!
+          if (inFireRange && almostReady && hasAmmo) {
             order.throttle = 0;
             const faceDiff = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
-            order.steer = Math.abs(faceDiff) > 48
+            order.steer = Math.abs(faceDiff) > 40
               ? clamp(Math.round((faceDiff / Math.max(1, spec.turnRate)) * FP), -FP, FP)
               : 0;
-          } else if (u.kind === "mbt" && inFireRange && dTarget < spec.gun.maxRange * 0.55) {
-            // Hold firing line with front armor facing enemy
+          } else if (inFireRange && dTarget < gunRange * 0.62 && hasAmmo) {
+            // Stand ground at optimal medium range, presenting front armor
             order.throttle = 0;
             const faceDiff = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
-            order.steer = clamp(Math.round((faceDiff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
+            order.steer = Math.abs(faceDiff) > 36
+              ? clamp(Math.round((faceDiff / Math.max(1, spec.turnRate)) * FP), -FP, FP)
+              : 0;
+          } else if (focusTarget && dist(u.x, u.y, focusTarget.x, focusTarget.y) < FP * 36 && u.kind === "mbt" && hasAmmo) {
+            // Concentrated armored push to bring all MBTs into firing line on the focus target!
+            const mv = driveToward(u, spec, focusTarget.x, focusTarget.y, false, tick);
+            order.throttle = mv.throttle;
+            order.steer = mv.steer;
           } else {
-            const obj = pickBestObjective(u, o.objectives, tick, role);
-            if (dist(u.x, u.y, obj[0], obj[1]) > FP * 2.2) {
-              const mv = driveToward(u, spec, obj[0], obj[1], false, tick);
+            const goal = (u.kind === "scout")
+              ? pickFlankerObjective(u, o.objectives, squadObj, tick)
+              : squadObj;
+            if (dist(u.x, u.y, goal[0], goal[1]) > FP * 2.2) {
+              const mv = driveToward(u, spec, goal[0], goal[1], isAir, tick);
               order.throttle = mv.throttle;
               order.steer = mv.steer;
             } else if (target) {
-              // On objective: face front armor toward enemy and hold steady
               order.throttle = 0;
               const faceDiff = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
               order.steer = clamp(Math.round((faceDiff / Math.max(1, spec.turnRate)) * FP), -FP, FP);
@@ -503,43 +519,40 @@ globalThis.controller = {
         }
       }
 
-      // 2. Weapons & velocity-lead aiming
+      // 2. Weapons & velocity-lead aiming (plus turret pre-aiming toward last known enemy)
       if (target) {
         const [vx, vy] = estimateTargetVelocity(target, tick);
         const d = dist(u.x, u.y, target.x, target.y);
 
-        if (spec.gun.mode === "none") {
-          if (spec.secondary && u.reload2 === 0 && d <= spec.secondary.maxRange) {
-            order.fire = true;
-          }
-        } else if (spec.gun.mode === "direct") {
+        if (spec.gun.mode === "direct") {
           const shellSpd = spec.gun.shellSpeed || FP * 2;
           const flightTicks = clamp(d / shellSpd, 0, 20);
-          const leadX = clamp(Math.round(target.x + vx * flightTicks * 0.75), 0, W * FP - 1);
-          const leadY = clamp(Math.round(target.y + vy * flightTicks * 0.75), 0, H * FP - 1);
+          const leadX = clamp(Math.round(target.x + vx * flightTicks * 0.78), 0, W * FP - 1);
+          const leadY = clamp(Math.round(target.y + vy * flightTicks * 0.78), 0, H * FP - 1);
           order.aimAt = [leadX, leadY];
           const aimAng = angleTo(u.x, u.y, leadX, leadY);
           const aimed = Math.abs(angDiff(u.turret, aimAng)) <= Math.max(12, spec.gun.aimTolerance);
-          const hasAmmo = spec.ammo == null || (u.ammo ?? 1) > 0;
           if (u.reload === 0 && hasAmmo && aimed && d <= spec.gun.maxRange) {
             if (!wouldHitFriendly(u, leadX, leadY, o.units)) {
               order.fire = true;
             }
           }
         } else if (spec.gun.mode === "indirect") {
-          const hasAmmo = spec.ammo == null || (u.ammo ?? 1) > 0;
           if (u.reload === 0 && hasAmmo && d >= spec.gun.minRange && d <= spec.gun.maxRange) {
             const leadX = clamp(Math.round(target.x + vx * 22), 0, W * FP - 1);
             const leadY = clamp(Math.round(target.y + vy * 22), 0, H * FP - 1);
             order.fire = [leadX, leadY];
           }
         }
+      } else if (lastSeenEnemy && tick - lastSeenEnemy.tick < 200) {
+        order.aimAt = [Math.round(lastSeenEnemy.x), Math.round(lastSeenEnemy.y)];
+      } else {
+        order.aimAt = [Math.round(squadObj[0]), Math.round(squadObj[1])];
       }
 
       units.push(order);
     }
 
-    // Update contact tracking for next tick velocity estimation
     for (const c of contacts) {
       prevContacts.set(c.id, { x: c.x, y: c.y, tick });
     }

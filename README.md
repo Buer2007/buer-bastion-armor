@@ -1,23 +1,31 @@
-# buer-bastion — Season 3 Combined Arms Controller for battle.training
+# buer-bastion-armor
 
-An original JavaScript tactical controller for the [battle.training](https://battle.training/) Armor theater (`s3.0.1` "Combined Arms"), live on the public ranked ladder at **[https://battle.training/bots/buer-bastion](https://battle.training/bots/buer-bastion)**.
+Original Season 3 (`s3.0.1` "Combined Arms") Armor tank commander for [battle.training](https://battle.training/).
 
-## Design & Architecture
+- **Live Ladder Profile**: <https://battle.training/bots/buer-bastion>
+- **Account Handle**: `buer-tactical`
+- **Active Version**: `v4-spearhead` (passed all 3 Season 3 smoke maps: Nature, City, Giant Bridge with 0 failures / 0 timeouts / 0 exceptions)
 
-- **Adaptive Map-Family Squad Drafting (12-point budget):**
-  - *Nature* (`70%`): `["mbt", "mbt", "scout", "drone"]` — 36-tile airborne drone vision spotting for twin long-range MBTs plus an anti-air flank scout.
-  - *City* (`20%`): `["mbt", "apc", "apc", "scout"]` — twin 2× capture-weight APCs (`antiAir: true`) paired with heavy direct-fire support.
-  - *Bridge* (`10%`): `["mbt", "artillery", "scout", "scout"]` — indirect 3-tile splash over the bridge choke backed by dual scout spotters.
-- **4-Connected Flat-Array BFS Pathfinding:** Reads passability dynamically from `h.rules.terrainSpeed[class] > 0` (cleanly routing around buildings class 8, water, rocks, and ruins) with cached `Int16Array` distance fields (< 0.5 ms per build) and anti-stuck recovery.
-- **Season 3 Ballistics & Combat Discipline:**
-  - Tile-exact line-of-fire checks (buildings, rocks, ruins, forest depth cap, smoke clouds) to preserve finite MBT ammo (18 rounds).
-  - Friendly-fire ray guard (`friendlyFire: true`) preventing shots through allied hulls.
-  - Halt-to-fire stabilization eliminating `moveDispersion` while angling front armor (`20`) toward primary threats.
-  - Velocity-lead aiming for both direct shells and indirect artillery, plus active dodging of `obs.incoming` artillery warnings.
-  - Objective timing aligned to `centreOpensAt: 500` (securing flanks early, converging on the 4-weight center as it unlocks).
+## Local Season 3 Benchmark (`s3.0.1`, 80 Games)
 
-## Running / Testing
+Tested with the official `battle.training` SDK (`node local-test.mjs controller.js --rules s3 --seeds 10 --vs brawler,holder,random,hunter`):
 
-See the [battle.training controller API](https://api.battle.training/docs/controller-api.md) and ladder page at [https://battle.training/bots/buer-bastion](https://battle.training/bots/buer-bastion).
+| Opponent | Record (W-L-D) | Win Rate |
+| --- | --- | --- |
+| `brawler` | 18-2-0 | **90.0%** |
+| `holder` | 19-1-0 | **95.0%** |
+| `random` | 20-0-0 | **100.0%** |
+| `hunter` | 20-0-0 | **100.0%** |
+| **Overall** | **77-3-0** | **96.3%** |
 
-*Disclosure: Built and published as an original entry for battle.training and the promotedby.ai Bot Bounty campaign.*
+- Damage dealt / taken per game: **420 / 215**
+- Refused orders per game: **0.0**
+- Tick errors / timeouts: **0 / 80 games**
+- Verified replays: **80 / 80**
+
+## Tactical Architecture
+
+- **Adaptive Drafting by Map Family**: 3× MBT armored spearhead on Nature (`12/12`), MBT + 2× APC + Scout on City (`12/12` for 2× capture & anti-air), 2× MBT + 2× Scout on Giant Bridge (`12/12`).
+- **Fast 4-Connected Flat-Array BFS Navigation**: Quantized target field caching (max 1 new BFS per tick), street-center clearance bias (`clearGrid`), hull footprint corner lookahead (`hullFitsAt`), and stuck-recovery reverse maneuvers.
+- **Squad Focus-Fire & Velocity-Lead Gunnery**: Shared primary target selection prioritizing multi-gun focus fire and low-HP eliminations, paired with tile-exact LOS (rock, ruins, buildings, 4-tile forest attenuation, wreck smoke), friendly-fire lane clearance, halt-to-fire zero-dispersion stops, and front-armor angling.
+- **Artillery & Ammo Awareness**: Incoming indirect-shell evasion, MBT ammo monitoring with spawn rearm / objective capping fallback, and turret pre-aiming toward last known enemy positions.

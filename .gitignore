@@ -1,3 +1,4 @@
 creds.json
 local-test.mjs
-
+arena-sim.mjs
+*.log

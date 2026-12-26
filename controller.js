@@ -28,12 +28,14 @@ function isTilePassable(tx, ty) {
 
 let bfsQueue = null;
 let bfsBuiltThisTick = false;
+let clearGrid = null;
 
 function buildNavGrids() {
   W = map.width;
   H = map.height;
   passGrid = new Uint8Array(W * H);
   costGrid = new Uint16Array(W * H);
+  clearGrid = new Uint8Array(W * H);
   bfsQueue = new Int32Array(W * H);
   const spd = rules.terrainSpeed || {};
   for (let i = 0; i < W * H; i++) {
@@ -42,7 +44,27 @@ function buildNavGrids() {
     passGrid[i] = s > 0 ? 1 : 0;
     costGrid[i] = s > 0 ? 1 : 65535;
   }
+  // Mark open-clearance tiles (not touching impassable wall/building/rock) so hulls center themselves in city streets
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const idx = y * W + x;
+      if (passGrid[idx] && passGrid[idx - 1] && passGrid[idx + 1] && passGrid[idx - W] && passGrid[idx + W]) {
+        clearGrid[idx] = 1;
+      }
+    }
+  }
   distCache.clear();
+}
+
+function hullFitsAt(x, y, rad) {
+  const r = rad ?? (FP * 0.52);
+  return (
+    isTilePassable(Math.floor(x / FP), Math.floor(y / FP)) &&
+    isTilePassable(Math.floor((x + r) / FP), Math.floor(y / FP)) &&
+    isTilePassable(Math.floor((x - r) / FP), Math.floor(y / FP)) &&
+    isTilePassable(Math.floor(x / FP), Math.floor((y + r) / FP)) &&
+    isTilePassable(Math.floor(x / FP), Math.floor((y - r) / FP))
+  );
 }
 
 // Ultra-fast flat-array 4-connected BFS (runs in <0.5ms on 128x128, cached by objective tile; max 1 new BFS per tick)
@@ -107,7 +129,7 @@ function getFieldTo(gx, gy) {
   return d;
 }
 
-// Compute smooth next waypoint 2 steps ahead along the BFS gradient
+// Compute smooth next waypoint 2 steps ahead along the BFS gradient, favoring open-clearance street centers
 function nextNavWaypoint(ux, uy, gx, gy) {
   const field = getFieldTo(gx, gy);
   if (!field) return [gx, gy];
@@ -118,13 +140,25 @@ function nextNavWaypoint(ux, uy, gx, gy) {
 
   let cx = tx, cy = ty;
   for (let step = 0; step < 2; step++) {
-    let bestD = field[cy * W + cx];
+    let bestScore = field[cy * W + cx] * 10 + (clearGrid[cy * W + cx] ? 0 : 6);
     let bx = cx, by = cy;
-    // Check 4-connected first, then safe diagonals
-    if (cx + 1 < W) { const nd = field[cy * W + cx + 1]; if (nd >= 0 && nd < bestD) { bestD = nd; bx = cx + 1; by = cy; } }
-    if (cx > 0) { const nd = field[cy * W + cx - 1]; if (nd >= 0 && nd < bestD) { bestD = nd; bx = cx - 1; by = cy; } }
-    if (cy + 1 < H) { const nd = field[(cy + 1) * W + cx]; if (nd >= 0 && nd < bestD) { bestD = nd; bx = cx; by = cy + 1; } }
-    if (cy > 0) { const nd = field[(cy - 1) * W + cx]; if (nd >= 0 && nd < bestD) { bestD = nd; bx = cx; by = cy - 1; } }
+    const cands = [
+      [cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]
+    ];
+    for (let k = 0; k < 4; k++) {
+      const nx = cands[k][0], ny = cands[k][1];
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const nIdx = ny * W + nx;
+      const nd = field[nIdx];
+      if (nd < 0) continue;
+      // Favor strictly closer tiles, breaking ties / near-ties strongly toward street-center clear tiles
+      const sc = nd * 10 + (clearGrid[nIdx] ? 0 : 6);
+      if (sc < bestScore && nd <= field[cy * W + cx]) {
+        bestScore = sc;
+        bx = nx;
+        by = ny;
+      }
+    }
     if (bx === cx && by === cy) break;
     cx = bx;
     cy = by;
@@ -274,14 +308,16 @@ function driveToward(u, spec, goalX, goalY, isAir, tick) {
 
   let want = angleTo(u.x, u.y, tx, ty);
   if (!isAir) {
-    // Micro-safety check 1.2 tiles ahead so hull never scrapes a building corner
-    const offsets = [0, 256, -256, 512, -512, 853, -853, 1280, -1280];
+    const radHull = (spec.radius ?? (FP * 0.55)) * 0.92;
+    const offsets = [0, 220, -220, 440, -440, 720, -720, 1024, -1024, 1400, -1400];
     for (const off of offsets) {
       const a = (want + off) & (FULL - 1);
       const rad = (a / FULL) * TWO_PI;
-      const nx = u.x + Math.cos(rad) * FP * 1.3;
-      const ny = u.y + Math.sin(rad) * FP * 1.3;
-      if (isTilePassable(Math.floor(nx / FP), Math.floor(ny / FP))) {
+      const nx1 = u.x + Math.cos(rad) * FP * 0.95;
+      const ny1 = u.y + Math.sin(rad) * FP * 0.95;
+      const nx2 = u.x + Math.cos(rad) * FP * 1.65;
+      const ny2 = u.y + Math.sin(rad) * FP * 1.65;
+      if (hullFitsAt(nx1, ny1, radHull) && hullFitsAt(nx2, ny2, radHull * 0.85)) {
         want = a;
         break;
       }
